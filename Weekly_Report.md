@@ -1,68 +1,54 @@
 # Weekly Report
 ## Previous Problems and Ongoing Work 
 
-Having understood weight quantization, how does activation quantization work? What kind of change occurred in between? How does SmoothQuant, as a typical representative work, carry out its operations?
+After reading the relevant papers on activation value quantization, what are the differences and commonalities in the activations among the three papers: AWQ, SmoothQuant, and SERQ? This week, I will conduct an analysis and comparison of these three quantitative papers.
 
 ## Plan For This Week  
 
-Read the relevant references of SmoothQuant and understand how does SmoothQuant address the issue of outliers in activation values.
+Read the relevant references of SERQ and understand how does SERQ address the issue of outliers in activation values. Besides, I will also conduct a comparison of the three papers.
 
 ## Accomplishments 
 
-1. Why insist on doing W8A8? (What makes W8A8 more difficult than W4A16?)
+## 1. What makes W8A8 more difficult than W4A16? Why is it necessary to choose W8A8?
 
-- W4A16 only quantizes the weights and activations to FP16: It only saves memory, and the saved space can be reserved for KV Cache, but the matrix multiplication is still FP16, so no computing power is saved.
-- W8A8 quantizes both the weights and activations into INT8: Only by doing this can it use the INT8 GEMM kernel, and at the same time save bandwidth and accelerate the calculation. This is the real bottleneck of large model services.
-- The difficulty lies in: When the LLM exceeds ~6.7B parameters, systematic outliers appear in the activations, with an amplitude about 100 times that of normal activations. Direct quantization will completely ruin the activation accuracy (in OPT-175B, the naive W8A8 only has 35.5% ≈ random guessing).
+W4A16 only saves memory, while the matrix multiplication still uses FP16, so the computing power is not saved. W8A8 can use INT8 GEMM, which saves bandwidth and accelerates the calculation. The difficulty lies in that the activations have systematic outliers. Direct quantization would ruin the activations (in the naive W8A8 of OPT-175B, it is only 35.5%, approximately equal to random guessing).
 
-2. What characteristics of outliers does the method rely on?
+## 2. Why does the equivalent transformation of SmoothQuant both "preserve equivalence" and "reduce errors"? Isn't this contradictory?
 
-- Three characteristics:
- 1. The activation ratio is difficult to quantify
- 2. Outliers occupy a large range (Δ = max/127, being stretched by outliers, leaving only 2-3 valid quantization levels in the ordinary channels) 
- 3. Outliers remain fixed on a few channels and do not change with tokens (persist in fixed channels).
-- The most crucial point is the third one: Because outliers are stably "fixed" on a few input channels (in the Ci direction), a smooth factor s that is estimated offline for each channel can be used to suppress them. If outliers randomly drift in each sentence, there is no stable target to target, and s fails, and the method does not hold.
+There is no contradiction. It ensures that the output Y remains unchanged; reducing the error comes from the fact that the error is redistributed after scaling - the activation divided by s becomes smaller, Δ becomes smaller, the steps become finer, and the error becomes smaller. And with a large amount of weight surplus, it can accommodate it. One is about "stability", and the other is about "moving the error".
 
-3. Why is Y = (X/s) * (sW) both "equivalent" and "reduces error"?
+## 3. α ranges from 0 to 1. Is the difficulty measured by moving towards activation or towards weights? Why must it be taken at the midpoint?
 
-- There is no contradiction. These two things belong to different levels:
-- Equivalence: Dividing by s and multiplying by s cancel each other out in the middle, and the output Y remains completely unchanged → the model is lossless and does not require training.
-- Reducing error: Quantization error = Δ/2, Δ = max/127. After dividing the activation by s → the max value of the corresponding channel becomes smaller → Δ_X becomes smaller → the quantization steps become finer → the error becomes smaller. At the same time, sW makes the weight max larger and Δ_W larger, but the weight distribution is flat and has a large margin, which can withstand it.
-- A causal chain in one sentence: s↑ → max of activation↓ → Δ_X↓ → error↓. Equivalence ensures "output remains unchanged", and the redistribution of Δ explains "error shifts from activation to weights".
+The larger the α value, the larger the s value, and the greater the difficulty shifts towards the weight. The smaller the α value, the greater the difficulty shifts towards the activation. There is a pit at each end. When α = 0, activation collapses; when α = 1, the weight collapses. Only between 0.4 and 0.6, the max values are close, and a single quantizer is sufficient.
 
-4. The direction of α and the reason for choosing the middle value
+## 4. Per-channel activation quantization is mathematically effective, but why can't it be done on the GPU? And why can SERQ do it?
 
-- Formula: s_j = max(|X_j|)^α / max(|W_j|)^(1−α)
-- Direction: 
-- When α increases (s increases) → more difficulty is imposed on the weights; when α decreases (s decreases) → more difficulty is imposed on the activation.
-- Why not choose the extremes: 
-- α = 0 (s is small) → the activation is not flattened → activation quantization collapse; α = 1 (s is large) → the weights are magnified to outliers → weight quantization collapse.
-- It must be the middle value: Only when α falls within the 0.4 - 0.6 sweet zone, is the maximum amplitude of activation and weights close, and the same INT8 quantizer is sufficient for both sides. Models with more outliers (GLM-130B) use α = 0.75, and LLaMA uses 0.8 - 0.9.
-- Note: Choosing α = 0/1 does not degenerate into AWQ/GPTQ; it only smooths the imbalance of the proportion and causes collapse of quantization on one side.
+Per-channel operates on the inner dimension Ci and requires inserting low-throughput instructions during the GEMM accumulation process, which will interrupt the Tensor Core pipeline. The scaling of SERQ (and SmoothQuant) is not done at runtime but is offline soldered into the parameters of the previous layer. The quantization is completed before runtime, and what is seen at runtime is just an ordinary INT4 GEMM.
 
-5. Why can't per-channel activation quantization be implemented by hardware? And why can SmoothQuant achieve this?
+## 5. What is the fundamental difference between SERQ and L2QER?
 
-- INT8 GEMM (Tensor Core) is a fixed high-throughput pipeline. per-channel scaling acts on the inner dimension Ci and needs to insert low-throughput instructions (conversion/CUDA Core operations) during accumulation, which will interrupt the GEMM pipeline and cause performance collapse. GEMM only allows scaling along the outer dimensions (tokens T, output channels Co).
-- SmoothQuant can do: Its s is not done at runtime but integrated offline into the parameters of the previous layer (LayerNorm/previous linear layer), quantizing X to X̂ before. The runtime kernel sees only the normal per-tensor/per-token INT8 GEMM, which is no different from conventional quantization.
-- Key point: per-channel is done in the inner layer of GEMM (unachievable) vs SmoothQuant is done offline before GEMM (achievable).
+L2QER combines L1 and L2 matrices in series, and requires online quantization once in the middle. SERQ uses only one R, directly calculating residuals for significant rows, performing a narrow matrix multiplication at once, with a full link of pure 4-bit, without online quantization, so it is faster.
 
-6. LLM.int8() also maintains accuracy, why is it still not a good solution?
+## 6. Is the "significant" in SERQ the same as that in AWQ?
 
-- LLM.int8() relies on mixed precision (outliers remain FP16 + the rest INT8), with poor hardware efficiency, and measured to be slower than FP16: Table 11 shows that on OPT-30B, LLM.int8() takes 654.9ms vs FP16's 659.9ms (≈ no acceleration), and on OPT-13B, 237ms, even slower than FP16's 152ms. While SmoothQuant O3 only takes 112ms.
-- Conclusion: "Maintaining accuracy"≠"useful". SmoothQuant wins by truly accelerating pure INT8 GEMM and saving memory, without the overhead of mixed precision.
+The basis for judgment is the same (both focus on activation), but the actions are different: AWQ is to scale the significant weights of protection, while SERQ is to perform low-rank reconstruction for significant rows. One is "protection", and the other is "directional repair".
 
-7. Why does O3 (static) lose accuracy? When should it not be used?
+## 7. How much can the static compensation of SERQ solve in the Agent scenario?
 
-- O3 = per-tensor static, Δ is calibrated offline using 512 Pile sentences. The offline-stored activation distribution is not equal to the actual sample distribution during inference. When encountering more outlier tokens, the welded Δ cannot cover → overflow/truncation → error increases.
-- Empirical evidence: BLOOM O3 drops by 0.8%, GLM-130B drops by approximately 1%. The paper attributes this to the mismatch between the static statistics and the actual distribution.
-- Scenarios where it is not advisable to use: Fluctuating activation distribution, severe long-tail outliers, large differences between task input and calibration set (out-of-domain input, extreme prompts) → Should revert to O2/O1 and use dynamic step size for calculation.
+The internal distribution can solve 80% to 90% of the problems. However, the multi-step generation of the Agent is a long-tail issue, and it can only compensate for about half of it. The GSM8K 23 vs 48 example is evidence of this. The root cause is that s, P, and R are all static. R and P are the first to mismatch, and SERQ, in order to save latency, actively gave up the online mechanism.
 
-## Ongoing Work  
+## 8. Will the additional overhead of low-rank branching outweigh the advantages of W4A4?
 
-How is the current W4A4 work being carried out?
+Scenario breakdown. Prefill and large batch cannot be processed. TTFT is 2 times faster and saves 2.48 times of memory usage. The low-rank branch is diluted by the main path. However, when batch=1, a single decode will be consumed. TPOT is only 0.47 times faster than FP16, which is slower than FP16 because decoding is the bandwidth bottleneck. The memory advantage remains.
 
-I'm going to search for a paper on the arxiv website to see how the author's thinking is presented.
+## 9. Since SERQ is not the one with the highest accuracy, why did we choose it?
+
+FlatQuant has higher accuracy but requires floating-point affine transformation during training and operation. SERQ is training-free, has the shortest calibration time and the lowest latency overhead. Its positioning is the most cost-effective among training-free W4A4 solutions, and it exposes the limitations of "W4A4" the most clearly, which is exactly what we need to do next.
+
+## 10. Why is it said that the static method in the Agent scenario is not good? Is there any data to support this claim?
+
+There are two points. The first is that in SERQ's own Table 6, W4A4 GSM8K was cut in half and LongBench also significantly declined. These are the data from the paper itself. The second is that the robustness in Table 5 was only verified on WikiText/Pile, and did not cover the distribution of tool invocations.
 
 ## Plan for Next Week 
 
-Read this paper: Saliency-Aware Low-Rank Error Reconstruction. To understand what the current W4A4 research is doing.
+Read the motivation sections of these three documents to explore what the research motivations are. Utilize AI tools to understand the code sections of these three papers and clarify the entire quantitative pipeline. Further understand why a certain design is beneficial for the operation of the chip.
